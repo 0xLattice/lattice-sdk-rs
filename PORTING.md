@@ -54,7 +54,8 @@ canonical block, balance or content hash. Submission uses a separate explicitly 
   Real HTTP tests cover 64 MiB streamed overflow, declared size limits, media type,
   authorization, chain paths, 404, redirect refusal, deadlines and cancellation.
 
-- Transaction composition now includes Ed25519 signing accounts, transfers,
+- Transaction composition now includes Ed25519 and SLH-DSA-SHA2-128s signing
+  accounts (the second matches Swift's published vectors byte for byte), transfers,
   canonical body/envelope encoding, signature alias normalization and duplicate
   rejection, exact pre-signing size estimates, wire submission payloads and state
   growth ceilings. Accounts do not implement Debug/Serialize for secret material.

@@ -68,6 +68,13 @@ fn signing_rejects_ambiguous_keys_and_unencodable_inputs() {
             .unwrap()
             .cid
     );
+    // The same key, its type written in one byte more.
+    let mut twice = canonical.clone();
+    twice.insert(
+        format!("ed8100{}", &signed.public_key[4..]),
+        signed.signature.clone(),
+    );
+    assert!(encode_signed_transaction(&twice, &signed.body_cid).is_err());
     let mut duplicate = canonical;
     duplicate.extend(alias);
     assert!(encode_signed_transaction(&duplicate, &signed.body_cid).is_err());
@@ -118,4 +125,55 @@ fn cross_chain_nonce_limit_and_wire_decimal_fields_are_enforced() {
     body.deposit_actions[0].nonce = u128::from(u64::MAX) + 1;
     assert!(encode_transaction_body(&body).is_err());
     assert!(transaction_payload(&BTreeMap::new(), &body).is_err());
+}
+
+/// Swift's published SLH-DSA-SHA2-128s vectors: the same private key gives the
+/// same address, the same signature and the same signed transaction.
+#[test]
+fn a_hash_based_key_signs_what_swift_signs() {
+    let file: serde_json::Value = serde_json::from_str(include_str!("swift-slh-dsa.json")).unwrap();
+    let named = |name: &str| {
+        let vectors = file["vectors"].as_array().unwrap();
+        vectors.iter().find(|v| v["name"] == name).unwrap()
+    };
+    let (key, signed) = (named("key"), named("transaction/signed"));
+    let private = hex::decode(key["privateKey"].as_str().unwrap()).unwrap();
+    let account = SigningAccount::from_private_key(&private).unwrap();
+    assert_eq!(account.public_key(), key["publicKey"]);
+    assert_eq!(account.address(), key["address"]);
+    assert_eq!(account.private_key(), private);
+
+    let body = hex::decode(signed["transactionBodyDagCborHex"].as_str().unwrap()).unwrap();
+    let body = lattice_cashew::cbor::decode(&body).unwrap();
+    let ours = account.sign_body(&body).unwrap();
+    let signatures = BTreeMap::from([(ours.public_key, ours.signature)]);
+    let envelope = encode_signed_transaction(&signatures, &ours.body_cid).unwrap();
+    assert_eq!(hex::encode(envelope.bytes), signed["dagCborHex"]);
+    assert_eq!(envelope.cid, signed["cid"]);
+
+    let mut damaged = private;
+    damaged[63] ^= 1;
+    assert!(SigningAccount::from_private_key(&damaged).is_err());
+    assert!(SigningAccount::from_private_key(&damaged[..48]).is_err());
+}
+
+#[test]
+fn a_generated_key_of_either_type_signs() {
+    for key_type in [KeyType::Ed25519, KeyType::SlhDsaSha2_128s] {
+        let account = SigningAccount::generate(key_type).unwrap();
+        let again = SigningAccount::from_private_key(&account.private_key()).unwrap();
+        assert_eq!(again.address(), account.address());
+        assert_ne!(
+            SigningAccount::generate(key_type).unwrap().address(),
+            account.address()
+        );
+        let body = build_transfer(account.address(), "to", 1, 0, 0, &["Nexus".into()]).unwrap();
+        let signed = again.sign_body(&body).unwrap();
+        assert!(crypto::verify(
+            &body.signing_preimage().unwrap(),
+            &signed.signature,
+            account.public_key()
+        ));
+    }
+    assert!(SigningAccount::generate(KeyType::P256).is_err());
 }

@@ -1,8 +1,13 @@
 //! Transaction composition; construction/signing does not prove node admission.
 use ed25519_dalek::{Signer, SigningKey};
 use lattice_cashew::cbor;
-use lattice_primitives::{AccountAction, TransactionBody, content_id, crypto, signing_preimage};
-use serde::Serialize;
+pub use lattice_multikey::KeyType;
+use lattice_multikey::Multikey;
+use lattice_primitives::{
+    AccountAction, Transaction, TransactionBody, content_id, crypto, signing_preimage,
+};
+use rand_core::RngCore;
+use slh_dsa::Sha2_128s;
 use std::collections::BTreeMap;
 
 #[derive(Debug, thiserror::Error)]
@@ -19,9 +24,13 @@ pub struct EncodedContent {
     pub bytes: Vec<u8>,
     pub cid: String,
 }
+enum Secret {
+    Ed25519(SigningKey),
+    SlhDsa(Box<slh_dsa::SigningKey<Sha2_128s>>),
+}
 /// Secret material is not exposed by Debug or Serialize.
 pub struct SigningAccount {
-    key: SigningKey,
+    secret: Secret,
     public_key: String,
     address: String,
 }
@@ -32,33 +41,83 @@ impl SigningAccount {
     pub fn address(&self) -> &str {
         &self.address
     }
-    pub fn from_private_key(seed: &[u8; 32]) -> Result<Self, TransactionError> {
-        let key = SigningKey::from_bytes(seed);
-        let public_key = format!("ed01{}", hex::encode(key.verifying_key().as_bytes()));
+    /// The private key as `from_private_key` takes it: a secret to keep.
+    pub fn private_key(&self) -> Vec<u8> {
+        match &self.secret {
+            Secret::Ed25519(key) => key.to_bytes().to_vec(),
+            Secret::SlhDsa(key) => key.to_vec(),
+        }
+    }
+    /// An Ed25519 private key is 32 bytes. An SLH-DSA-SHA2-128s one is the 64
+    /// bytes `SK.seed || SK.prf || PK.seed || PK.root`, and is refused when its
+    /// root does not belong to its seeds.
+    pub fn from_private_key(bytes: &[u8]) -> Result<Self, TransactionError> {
+        match bytes.len() {
+            32 => Self::new(Secret::Ed25519(SigningKey::from_bytes(
+                bytes.try_into().expect("32 bytes"),
+            ))),
+            64 => {
+                let key = slh_dsa_key(&bytes[..48]);
+                if key.to_vec() != bytes {
+                    return Err(TransactionError::Invalid(
+                        "private key's root does not belong to its seeds",
+                    ));
+                }
+                Self::new(Secret::SlhDsa(Box::new(key)))
+            }
+            _ => Err(TransactionError::Invalid("private key length")),
+        }
+    }
+    pub fn generate(key_type: KeyType) -> Result<Self, TransactionError> {
+        let mut seed = [0; 48];
+        rand_core::OsRng.fill_bytes(&mut seed);
+        match key_type {
+            KeyType::Ed25519 => Self::from_private_key(&seed[..32]),
+            KeyType::SlhDsaSha2_128s => Self::new(Secret::SlhDsa(Box::new(slh_dsa_key(&seed)))),
+            _ => Err(TransactionError::Invalid("no signatures of this key type")),
+        }
+    }
+    fn new(secret: Secret) -> Result<Self, TransactionError> {
+        let (key_type, key_bytes) = match &secret {
+            Secret::Ed25519(key) => (KeyType::Ed25519, key.verifying_key().as_bytes().to_vec()),
+            Secret::SlhDsa(key) => (KeyType::SlhDsaSha2_128s, key.as_ref().as_ref().to_vec()),
+        };
+        let public_key = Multikey {
+            key_type,
+            key_bytes,
+        }
+        .hex_encoded();
         let address = crypto::create_address(&public_key)?;
         Ok(Self {
-            key,
+            secret,
             public_key,
             address,
         })
     }
-    pub fn generate() -> Result<Self, TransactionError> {
-        Self::from_private_key(&SigningKey::generate(&mut rand_core::OsRng).to_bytes())
-    }
     pub fn sign_body(&self, body: &TransactionBody) -> Result<SignedBody, TransactionError> {
         let encoded = encode_transaction_body(body)?;
         let preimage = signing_preimage(&encoded.cid, &body.chain_path, body.nonce);
-        let signature = hex::encode(
-            self.key
-                .sign(&crypto::signature_payload(&preimage))
-                .to_bytes(),
-        );
+        let message = crypto::signature_payload(&preimage);
+        let signature = match &self.secret {
+            Secret::Ed25519(key) => hex::encode(key.sign(&message).to_bytes()),
+            // Pure, with an empty context and no added randomness: the same
+            // body is signed the same way every time.
+            Secret::SlhDsa(key) => hex::encode(
+                key.try_sign_with_context(&message, &[], None)
+                    .expect("an empty context")
+                    .to_vec(),
+            ),
+        };
         Ok(SignedBody {
             body_cid: encoded.cid,
             public_key: self.public_key.clone(),
             signature,
         })
     }
+}
+/// FIPS 205 key generation from `SK.seed || SK.prf || PK.seed`.
+fn slh_dsa_key(seeds: &[u8]) -> slh_dsa::SigningKey<Sha2_128s> {
+    slh_dsa::SigningKey::slh_keygen_internal(&seeds[..16], &seeds[16..32], &seeds[32..48])
 }
 #[derive(Debug)]
 pub struct SignedBody {
@@ -110,45 +169,30 @@ pub fn encode_signed_transaction(
             hex::decode(key).map_err(|_| TransactionError::Invalid("signature key is not hex"))?;
         let value =
             hex::decode(value).map_err(|_| TransactionError::Invalid("signature is not hex"))?;
-        if key.len() != 34 || key[..2] != [0xed, 1] || value.len() != 64 {
+        let key = Multikey::decode(&key)
+            .map_err(|_| TransactionError::Invalid("signature key is of no known type"))?;
+        if !matches!(
+            (key.key_type, key.key_bytes.len(), value.len()),
+            (KeyType::Ed25519, 32, 64) | (KeyType::SlhDsaSha2_128s, 32, 7856)
+        ) {
             return Err(TransactionError::Invalid(
                 "signature key or signature length",
             ));
         }
         if normalized
-            .insert(hex::encode(key), hex::encode(value))
+            .insert(key.hex_encoded(), hex::encode(value))
             .is_some()
         {
             return Err(TransactionError::Invalid("duplicate signature key"));
         }
     }
-    #[derive(Serialize)]
-    struct Entry {
-        key: String,
-        value: String,
-    }
-    #[derive(Serialize)]
-    struct Body<'a> {
-        #[serde(rename = "rawCID")]
-        raw_cid: &'a str,
-    }
-    #[derive(Serialize)]
-    struct Envelope<'a> {
-        body: Body<'a>,
-        signatures: Vec<Entry>,
-    }
-    let envelope = Envelope {
-        body: Body { raw_cid: body_cid },
-        signatures: normalized
-            .into_iter()
-            .map(|(key, value)| Entry { key, value })
-            .collect(),
-    };
+    let signed = Transaction::new(normalized, lattice_cashew::Header::from_cid(body_cid)?);
     Ok(EncodedContent {
-        bytes: cbor::encode(&envelope)?,
-        cid: content_id(&envelope)?,
+        bytes: cbor::encode(&signed)?,
+        cid: content_id(&signed)?,
     })
 }
+/// The size once every signer has signed with an Ed25519 key.
 pub fn signed_transaction_size(body: &TransactionBody) -> Result<usize, TransactionError> {
     let encoded = encode_transaction_body(body)?;
     let signatures = body
