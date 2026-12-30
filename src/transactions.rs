@@ -25,7 +25,7 @@ pub struct EncodedContent {
     pub cid: String,
 }
 enum Secret {
-    Ed25519(SigningKey),
+    Ed25519(Box<SigningKey>),
     SlhDsa(Box<slh_dsa::SigningKey<Sha2_128s>>),
 }
 /// Secret material is not exposed by Debug or Serialize.
@@ -53,9 +53,9 @@ impl SigningAccount {
     /// root does not belong to its seeds.
     pub fn from_private_key(bytes: &[u8]) -> Result<Self, TransactionError> {
         match bytes.len() {
-            32 => Self::new(Secret::Ed25519(SigningKey::from_bytes(
+            32 => Self::new(Secret::Ed25519(Box::new(SigningKey::from_bytes(
                 bytes.try_into().expect("32 bytes"),
-            ))),
+            )))),
             64 => {
                 let key = slh_dsa_key(&bytes[..48]);
                 if key.to_vec() != bytes {
